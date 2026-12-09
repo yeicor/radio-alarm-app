@@ -7,11 +7,14 @@ import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.exp
 
 /**
- * Normalizes decoded audio towards a stable level. The gain is derived per buffer from its
- * RMS and peak, then capped and smoothed so quiet and loud intervals converge without
- * pumping or clipping. Only gain is applied, so pitch and intonation are untouched.
+ * Normalizes decoded audio towards a stable level. Loudness is measured from the audible
+ * part of each buffer (silence is ignored) and limited by the buffer peak. The gain is
+ * applied to the whole buffer: it drops instantly when the audio gets loud so transients
+ * cannot overshoot, then releases smoothly over time when the audio gets quiet. Only gain
+ * is applied, so pitch and intonation are untouched.
  *
  * PCM buffers handed to audio processors are always in native byte order, but
  * [ByteBuffer.duplicate] resets the buffer's order flag to big-endian. Every view created
@@ -23,11 +26,18 @@ class AutoBalanceProcessor(
     private val enabled: () -> Boolean,
     private val onGainChanged: (Float) -> Unit = {},
 ) : BaseAudioProcessor() {
+    private companion object {
+        /** Time constant for raising gain after a loud interval. */
+        const val RELEASE_TIME_CONSTANT_SECONDS = 0.5
+    }
+
     @Volatile
     var currentGain: Float = 1f
         private set
 
     private var encoding = AudioFormat.ENCODING_PCM_16BIT
+    private var sampleRate = 44_100
+    private var bytesPerFrame = 2
     private var smoothedGain = 1f
 
     override fun onConfigure(
@@ -40,22 +50,41 @@ class AutoBalanceProcessor(
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
         encoding = inputAudioFormat.encoding
+        sampleRate = inputAudioFormat.sampleRate.coerceAtLeast(1)
+        val bytesPerSample = when (encoding) {
+            AudioFormat.ENCODING_PCM_8BIT -> 1
+            AudioFormat.ENCODING_PCM_FLOAT -> 4
+            else -> 2
+        }
+        bytesPerFrame = inputAudioFormat.channelCount.coerceAtLeast(1) * bytesPerSample
         return inputAudioFormat
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val size = inputBuffer.remaining()
         if (size == 0) return
-        val target = if (enabled()) {
-            AudioSignal.balanceGain(
-                AudioSignal.rms(inputBuffer, encoding),
-                AudioSignal.peak(inputBuffer, encoding),
-            )
+        val active = enabled()
+        val target = if (active) {
+            val peak = AudioSignal.peak(inputBuffer, encoding)
+            val level = AudioSignal.activeRms(inputBuffer, encoding, peak)
+            // A silent buffer carries no information; hold the current gain instead of
+            // drifting towards unity, so the next audible buffer starts at a stable level.
+            if (level <= 0f) smoothedGain else AudioSignal.balanceGain(level, peak)
         } else {
             1f
         }
-        // Lower quickly when an interval gets loud, raise gently when it gets quiet.
-        smoothedGain += (target - smoothedGain) * if (target < smoothedGain) 0.35f else 0.10f
+        when {
+            !active -> smoothedGain = 1f
+            // Instant attack: a loud buffer or transient must never wait for the release
+            // curve, otherwise the old higher gain turns it into a clipping peak.
+            target < smoothedGain -> smoothedGain = target
+            target > smoothedGain -> {
+                val frames = (size / bytesPerFrame).coerceAtLeast(1)
+                val seconds = frames.toDouble() / sampleRate
+                val release = 1.0 - exp(-seconds / RELEASE_TIME_CONSTANT_SECONDS)
+                smoothedGain += (target - smoothedGain) * release.toFloat()
+            }
+        }
         currentGain = smoothedGain
         onGainChanged(smoothedGain)
 

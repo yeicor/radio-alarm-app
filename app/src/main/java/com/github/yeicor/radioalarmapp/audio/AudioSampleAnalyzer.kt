@@ -124,7 +124,12 @@ object AudioSampleAnalyzer {
                         if (output != null && info.size > 0) {
                             output.position(info.offset)
                             output.limit(info.offset + info.size)
-                            maxRms = max(maxRms, AudioSignal.rms(output, encoding))
+                            // Ignore silent padding so a short burst is measured by its
+                            // audible part instead of being diluted to near-silence.
+                            val peak = AudioSignal.peak(output, encoding)
+                            val active = AudioSignal.activeRms(output, encoding, peak)
+                            val level = if (active > 0f) active else AudioSignal.rms(output, encoding)
+                            maxRms = max(maxRms, level)
                             sawOutput = true
                             val bytesPerSample = when (encoding) {
                                 AudioFormat.ENCODING_PCM_8BIT -> 1

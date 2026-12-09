@@ -52,8 +52,18 @@ class AlarmSettingsTest {
     }
 
     @Test
-    fun audioSignal_balanceGain_respectsPeakLimit() {
-        assertEquals(1f, AudioSignal.balanceGain(0.01f, peak = 0.95f), 0.001f)
+    fun audioSignal_balanceGain_respectsPeakCeiling() {
+        assertEquals(
+            AudioSignal.BALANCE_PEAK_CEILING / 0.95f,
+            AudioSignal.balanceGain(0.01f, peak = 0.95f),
+            0.001f,
+        )
+        // Even when attenuating, a peaky source must stay under the ceiling.
+        assertEquals(
+            AudioSignal.BALANCE_PEAK_CEILING / 0.9f,
+            AudioSignal.balanceGain(0.1f, peak = 0.9f),
+            0.001f,
+        )
     }
 
     @Test

@@ -43,9 +43,13 @@ class SilenceMonitor : TeeAudioProcessor.AudioBufferSink {
     }
 
     override fun handleBuffer(buffer: ByteBuffer) {
-        val r = AudioSignal.rms(buffer, encoding)
-        currentRms = if (currentRms == 0f) r else (currentRms * 0.7f + r * 0.3f)
-        val effectiveRms = r * volumeFactor * balanceGain
+        // Use the audible part of the buffer so mostly-silent chunks with a burst are not
+        // mistaken for silence, matching how the balancer measures loudness.
+        val peak = AudioSignal.peak(buffer, encoding)
+        val active = AudioSignal.activeRms(buffer, encoding, peak)
+        val level = if (active > 0f) active else AudioSignal.rms(buffer, encoding)
+        currentRms = if (currentRms == 0f) level else (currentRms * 0.7f + level * 0.3f)
+        val effectiveRms = level * volumeFactor * balanceGain
         if (AudioSignal.isAudible(effectiveRms, threshold)) {
             lastAudibleAtMs = SystemClock.elapsedRealtime()
         }

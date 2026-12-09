@@ -62,6 +62,97 @@ class AutoBalanceTest {
     }
 
     @Test
+    fun activeRmsIgnoresMostlySilentBuffers() {
+        // 95% silence with a short audible burst: plain RMS is diluted, active RMS is not.
+        val samples = ShortArray(2_000)
+        sine(100, 8_000.0).copyInto(samples, destinationOffset = 0)
+        val buffer = pcm16(samples)
+        val encoding = AudioFormat.ENCODING_PCM_16BIT
+        val peak = AudioSignal.peak(buffer, encoding)
+        val fullRms = AudioSignal.rms(buffer, encoding)
+        val activeRms = AudioSignal.activeRms(buffer, encoding, peak)
+
+        assertTrue("active level should ignore silence, full=$fullRms active=$activeRms", activeRms > fullRms * 4)
+    }
+
+    @Test
+    fun mostlySilentBufferWithBurstDoesNotProduceCrazyPeak() {
+        val processor = processor()
+        val samples = ShortArray(2_000)
+        sine(40, 16_384.0).copyInto(samples, destinationOffset = 0)
+
+        processor.queueInput(pcm16(samples))
+        val gain = processor.currentGain
+        val out = processor.getOutput().order(ByteOrder.nativeOrder()).asShortBuffer()
+        var peak = 0
+        while (out.hasRemaining()) {
+            peak = maxOf(peak, abs(out.get().toInt()))
+        }
+
+        // The burst is 0.5 of full scale; the old silence-diluted RMS boosted it to ~0.95.
+        assertTrue("burst must stay below the peak ceiling, gain=$gain peak=$peak", peak <= 5_000)
+    }
+
+    @Test
+    fun lateBurstInLongBufferStaysUnderCeiling() {
+        val processor = processor()
+        // 20k+ samples of silence, then a burst past the old 16k analysis cap.
+        val samples = ShortArray(40_000)
+        sine(400, 30_000.0).copyInto(samples, destinationOffset = 35_000)
+
+        processor.queueInput(pcm16(samples))
+        val out = processor.getOutput().order(ByteOrder.nativeOrder()).asShortBuffer()
+        var peak = 0
+        while (out.hasRemaining()) {
+            peak = maxOf(peak, abs(out.get().toInt()))
+        }
+
+        assertTrue(
+            "late transient must still respect the peak ceiling, gain=${processor.currentGain} peak=$peak",
+            peak <= 32_768 * AudioSignal.BALANCE_PEAK_CEILING + 1,
+        )
+    }
+
+    @Test
+    fun instantAttackDropsGainBeforeLoudBufferIsApplied() {
+        val processor = processor()
+        val quiet = sine(2_000, 2_000.0)
+        val loud = sine(2_000, 30_000.0)
+
+        repeat(30) { processor.queueInput(pcm16(quiet)) }
+        assertTrue(processor.currentGain > 1f)
+
+        processor.queueInput(pcm16(loud))
+        val gain = processor.currentGain
+        assertEquals(AudioSignal.BALANCE_MIN_GAIN, gain, 0.001f)
+
+        val out = processor.getOutput().order(ByteOrder.nativeOrder()).asShortBuffer()
+        var peak = 0
+        while (out.hasRemaining()) {
+            peak = maxOf(peak, abs(out.get().toInt()))
+        }
+        assertTrue("loud buffer must not overshoot, peak=$peak", peak <= 32_768 * AudioSignal.BALANCE_PEAK_CEILING + 1)
+    }
+
+    @Test
+    fun releaseRaisesGainGraduallyAfterLoudBuffer() {
+        val processor = processor()
+        val loud = sine(2_000, 30_000.0)
+        val quiet = sine(2_000, 2_000.0)
+
+        processor.queueInput(pcm16(loud))
+        assertEquals(AudioSignal.BALANCE_MIN_GAIN, processor.currentGain, 0.001f)
+
+        processor.queueInput(pcm16(quiet))
+        val afterOne = processor.currentGain
+        assertTrue("release must not jump to target, gain=$afterOne", afterOne > 0.25f && afterOne < 1f)
+
+        repeat(40) { processor.queueInput(pcm16(quiet)) }
+        val afterMany = processor.currentGain
+        assertTrue("release should approach the quiet target, gain=$afterMany", afterMany > 1.6f)
+    }
+
+    @Test
     fun loudAudioIsAttenuatedAndStaysIntelligible() {
         val processor = processor()
         val samples = sine(2_000, 30_000.0)
